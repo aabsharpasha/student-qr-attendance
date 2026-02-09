@@ -19,7 +19,7 @@ const { width } = Dimensions.get('window');
 
 const API_ENABLED = true;
 
-const API_BASE_URL = 'https://nice-weeks-lay.loca.lt';
+const API_BASE_URL = 'https://seven-jeans-stop.loca.lt';
 const ATTENDANCE_API_URL = `${API_BASE_URL}/check-in`;
 const BIND_API_URL = `${API_BASE_URL}/bind-device`;
 const DEMO_STUDENT_ID = 'DEMO-STUDENT-001';
