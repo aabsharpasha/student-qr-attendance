@@ -9,7 +9,8 @@ import {
   Dimensions,
   FlatList,
   ActivityIndicator,
-  Alert,
+  Image,
+  ScrollView,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Application from 'expo-application';
@@ -19,10 +20,20 @@ const { width } = Dimensions.get('window');
 
 const API_ENABLED = true;
 
-const API_BASE_URL = 'https://seven-jeans-stop.loca.lt';
+//const API_BASE_URL = 'https://orange-dancers-join.loca.lt';
+const API_BASE_URL = 'https://student-qr-api-production.up.railway.app';
 const ATTENDANCE_API_URL = `${API_BASE_URL}/check-in`;
+const PHOTO_MATCH_URL = `${API_BASE_URL}/match-photo`;
 const BIND_API_URL = `${API_BASE_URL}/bind-device`;
 const DEMO_STUDENT_ID = 'DEMO-STUDENT-001';
+
+// Timezone: Indian Standard Time (Asia/Kolkata) for all date/time display
+const TIMEZONE = 'Asia/Kolkata';
+
+// QR validity window — dashboard refresh (30s) + 60s buffer
+const QR_MAX_AGE_SECONDS = 90;
+// Allow ts up to this many seconds in "future" (phone clock behind server)
+const QR_CLOCK_SKEW_TOLERANCE = 120;
 
 
 // School theme
@@ -39,6 +50,10 @@ export default function App() {
   const [studentId, setStudentId] = useState(null);
   const [binding, setBinding] = useState(false);
   const processingScan = useRef(false);
+  const cameraRef = useRef(null);
+  const [capturing, setCapturing] = useState(false);
+  const [verificationStep, setVerificationStep] = useState('qr'); // 'qr' | 'photo'
+  const pendingQrPayload = useRef(null); // { qrPayload, scannedAt, coords } - stored when QR scanned, used after photo match
 
   useEffect(() => {
     let mounted = true;
@@ -102,13 +117,62 @@ export default function App() {
     ].join('\n');
   };
 
+  const sendCheckIn = async (payload) => {
+    const response = await fetch(ATTENDANCE_API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let body = {};
+    let bodyText = '';
+    try {
+      bodyText = await response.text();
+      if (bodyText) body = JSON.parse(bodyText);
+    } catch (_) {
+      body = {};
+    }
+    return { response, body, bodyText };
+  };
+
+  const LOG = (step, msg, extra) => {
+    console.log(`[ATTENDANCE] ${step}:`, msg, extra ?? '');
+  };
+
+  const isQrExpired = (qrPayloadStr) => {
+    try {
+      const qr = JSON.parse(qrPayloadStr);
+      let ts = qr.ts != null ? parseInt(qr.ts, 10) : null;
+      if (ts == null) return true;
+      if (ts > 1e12) ts = Math.floor(ts / 1000);
+      const now = Math.floor(Date.now() / 1000);
+      const age = now - ts;
+      LOG('QR_VALIDITY', `ts=${ts} now=${now} age=${age}s max=${QR_MAX_AGE_SECONDS} skew=${QR_CLOCK_SKEW_TOLERANCE}`, { expired: age > QR_MAX_AGE_SECONDS || age < -QR_CLOCK_SKEW_TOLERANCE });
+      if (age > QR_MAX_AGE_SECONDS) return true;
+      if (age < -QR_CLOCK_SKEW_TOLERANCE) return true;
+      return false;
+    } catch (_) {
+      return true;
+    }
+  };
+
   const handleBarcodeScanned = async ({ data }) => {
     if (processingScan.current) return;
     processingScan.current = true;
     setScanned(true);
-    setSending(true);
-    const scannedAt = Math.floor(Date.now() / 1000);
+    LOG('SCAN', 'QR scanned', { dataLen: data?.length });
     try {
+      if (isQrExpired(data)) {
+        LOG('SCAN', 'QR expired - showing error');
+        setScanResult({
+          success: false,
+          expired: true,
+          title: 'QR Expired',
+          message: 'QR code expired. Ask teacher for a new one.',
+        });
+        processingScan.current = false;
+        return;
+      }
+      const scannedAt = Math.floor(Date.now() / 1000);
       const coords = await getLocation();
       const payload = {
         student_id: studentId ?? DEMO_STUDENT_ID,
@@ -118,74 +182,127 @@ export default function App() {
         lat: coords.lat,
         lng: coords.lng,
       };
+      pendingQrPayload.current = payload;
+      LOG('SCAN', 'QR valid - moving to photo step', { student_id: payload.student_id, lat: payload.lat, lng: payload.lng });
+      setVerificationStep('photo');
+    } finally {
+      processingScan.current = false;
+    }
+  };
 
-      const qrDetails = formatQrDetails(data);
-      const payloadSummary = formatPayloadSummary(payload);
+  const captureAndVerifyPhoto = async () => {
+    if (!cameraRef.current || capturing || !pendingQrPayload.current) return;
+    LOG('PHOTO', 'Starting capture');
+    setCapturing(true);
+    setSending(true);
+    try {
+      const photo = await cameraRef.current.takePictureAsync({ quality: 0.5, base64: true });
+      LOG('PHOTO', 'Photo captured', { hasBase64: !!photo?.base64, hasUri: !!photo?.uri });
+      if (!photo?.base64) {
+        setScanResult({ success: false, title: 'Capture failed', message: 'Could not get photo data.' });
+        setSending(false);
+        setCapturing(false);
+        return;
+      }
 
       if (!API_ENABLED) {
         setScanResult({
           success: true,
           title: 'Scan recorded',
-          message: 'Attendance recorded (API disabled).\n\n' + qrDetails,
+          message: 'Attendance recorded (API disabled).\n\nPhoto verification skipped.',
         });
+        setVerificationStep('qr');
+        pendingQrPayload.current = null;
         setSending(false);
-        processingScan.current = false;
+        setCapturing(false);
         return;
       }
 
-      console.log("📦 Payload:", JSON.stringify(payload, null, 2));
-      const response = await fetch(ATTENDANCE_API_URL, {
+      LOG('PHOTO_MATCH', 'Calling match-photo API', { student_id: studentId ?? DEMO_STUDENT_ID });
+      const matchResp = await fetch(PHOTO_MATCH_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          student_id: studentId ?? DEMO_STUDENT_ID,
+          photo_base64: photo.base64,
+        }),
       });
-
-      let body = {};
-      let bodyText = '';
+      let matchBody = {};
       try {
-        bodyText = await response.text();
-        if (bodyText) body = JSON.parse(bodyText);
+        matchBody = await matchResp.json();
       } catch (_) {
-        body = {};
+        matchBody = {};
       }
+
+      const isMatch = matchResp.ok && (matchBody.match === true || matchBody.matched === true || matchBody.success === true);
+      LOG('PHOTO_MATCH', 'Match result', { ok: matchResp.ok, isMatch, score: matchBody.score, body: matchBody });
+
+      const payload = pendingQrPayload.current;
+      if (!isMatch) {
+        payload.photo_matched = false;
+        payload.suspicious_reason = 'Face verification failed';
+      } else {
+        payload.photo_matched = true;
+      }
+
+      LOG('CHECK_IN', 'Calling check-in API', { photo_matched: payload.photo_matched, suspicious_reason: payload.suspicious_reason });
+      const { response, body, bodyText } = await sendCheckIn(payload);
+      LOG('CHECK_IN', 'Check-in result', { ok: response.ok, status: response.status, body });
 
       if (response.ok) {
-        const message = body.message ?? body.msg ?? 'Your attendance has been marked.';
-        setScanResult({ success: true, title: 'Attendance marked', message });
-        setSending(false);
-        processingScan.current = false;
-        return;
-      }
-
-      const detail = body.detail;
-      let errorMessage = '';
-      if (typeof detail === 'string') {
-        errorMessage = detail;
-      } else if (Array.isArray(detail) && detail.length > 0) {
-        errorMessage = detail.map((d) => d.msg ?? d.message ?? JSON.stringify(d)).join('\n');
-      } else if (body.message ?? body.msg ?? body.error) {
-        errorMessage = String(body.message ?? body.msg ?? body.error);
-      }
-      if (!errorMessage) {
-        if (response.status === 404) {
-          errorMessage = 'Endpoint not found. Make sure the API URL ends with /check-in';
+        const isAlreadyChecked = body.status === 'already_checked';
+        const message = isAlreadyChecked
+          ? (body.message ?? 'Attendance already marked.')
+            : isMatch
+            ? (body.message ?? body.msg ?? 'Your attendance has been marked.')
+            : 'Your attendance has been recorded. The photo did not match our records and has been flagged for verification by your teacher.';
+        const title = isAlreadyChecked ? 'Attendance already marked' : isMatch ? 'Attendance marked' : 'Attendance marked';
+        const sid = payload?.student_id ?? studentId ?? DEMO_STUDENT_ID;
+        setScanResult({
+          success: true,
+          suspicious: false,
+          alreadyChecked: isAlreadyChecked,
+          title,
+          message,
+          photoUri: photo.uri,
+          photoMatch: isMatch,
+          studentId: sid,
+        });
+      } else {
+        const detail = body.detail;
+        let errorMessage = '';
+        if (typeof detail === 'string') {
+          errorMessage = detail;
+        } else if (Array.isArray(detail) && detail.length > 0) {
+          errorMessage = detail.map((d) => d.msg ?? d.message ?? JSON.stringify(d)).join('\n');
         } else {
-          errorMessage = bodyText && bodyText.length < 200 ? bodyText : `Server error (${response.status}). Please try again later.`;
+          errorMessage = body.message ?? body.msg ?? body.error ?? (bodyText && bodyText.length < 200 ? bodyText : `Server error (${response.status}).`);
         }
+        const isExpired = /expired/i.test(errorMessage);
+        const errorTitle = isExpired ? 'QR Expired' : response.status === 400 ? 'Invalid QR' : response.status === 403 ? 'Check-in not allowed' : response.status === 404 ? 'Not found' : 'Error';
+        setScanResult({
+          success: false,
+          expired: isExpired,
+          title: errorTitle,
+          message: isExpired ? 'QR code expired. Ask teacher for a new one.' : errorMessage,
+        });
       }
-
-      const errorTitle = response.status === 400 ? 'Invalid QR' : response.status === 403 ? 'Check-in not allowed' : response.status === 404 ? 'Not found' : 'Error';
-      setScanResult({ success: false, title: errorTitle, message: errorMessage });
+      setVerificationStep('qr');
+      pendingQrPayload.current = null;
     } catch (err) {
-      const msg = err.message || 'Failed to mark attendance.';
+      const msg = err.message || 'Failed to verify or mark attendance.';
+      const isExpired = /expired/i.test(msg);
       setScanResult({
         success: false,
-        title: 'Error',
-        message: err.name === 'TypeError' && msg.includes('fetch') ? 'Network error. Check your connection and try again.' : msg,
+        expired: isExpired,
+        title: isExpired ? 'QR Expired' : 'Error',
+        message: isExpired ? 'QR code expired. Ask teacher for a new one.' : (err.name === 'TypeError' && msg.includes('fetch') ? 'Network error. Check your connection and try again.' : msg),
       });
+      setVerificationStep('qr');
+      pendingQrPayload.current = null;
     } finally {
       setSending(false);
-      processingScan.current = false;
+      setCapturing(false);
     }
   };
 
@@ -193,14 +310,19 @@ export default function App() {
     setScreen('home');
     setScanned(false);
     setScanResult(null);
+    setVerificationStep('qr');
+    pendingQrPayload.current = null;
   };
 
   const scanAgain = () => {
     setScanned(false);
     setScanResult(null);
+    setVerificationStep('qr');
+    pendingQrPayload.current = null;
   };
 
- 
+
+
   const demoIds = ['STU_001', 'STU_002', 'STU_003', 'STU_004', 'STU_005'];
 
   const bindStudent = async (id) => {
@@ -321,23 +443,55 @@ export default function App() {
     );
   }
 
-  // Scanner screen: show result (camera closed) or camera
+  // Scanner screen: show result, or photo verification, or QR scan
   const showResultScreen = scanned && scanResult !== null;
+  const isPhotoStep = verificationStep === 'photo';
+
+  const safeTop = Platform.OS === 'ios' ? 54 : (StatusBar.currentHeight ?? 32);
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor={showResultScreen ? '#1B365D' : '#1B365D'} />
-      <View style={[styles.scannerHeader, showResultScreen && styles.scannerHeaderResult]}>
-        <TouchableOpacity style={styles.backBtn} onPress={goToHome}>
+      <StatusBar barStyle="light-content" backgroundColor="#1B365D" />
+      <View style={[styles.scannerHeader, showResultScreen && styles.scannerHeaderResult, { paddingTop: safeTop + 12 }]}>
+        <TouchableOpacity style={[styles.backBtn, { top: safeTop + 8 }]} onPress={isPhotoStep && !sending ? () => { setVerificationStep('qr'); pendingQrPayload.current = null; setScanned(false); } : goToHome}>
           <Text style={styles.backBtnText}>← Back</Text>
         </TouchableOpacity>
-        <Text style={styles.scannerHeaderTitle}>{showResultScreen ? 'Result' : 'Scan QR'}</Text>
+        <Text style={styles.scannerHeaderTitle}>
+          {showResultScreen ? (scanResult?.title ?? 'Result') : isPhotoStep ? 'Verify identity' : 'Scan QR'}
+        </Text>
       </View>
 
       {showResultScreen ? (
-        <View style={styles.resultScreen}>
-          <View style={[styles.resultIconWrap, scanResult.success ? styles.resultIconSuccess : styles.resultIconError]}>
-            <Text style={styles.resultIcon}>{scanResult.success ? '✓' : '✕'}</Text>
+        <ScrollView style={styles.resultScreen} contentContainerStyle={styles.resultScreenContent} showsVerticalScrollIndicator={false}>
+          {scanResult.photoUri && scanResult.success && (
+            <View style={styles.resultPhotoWrap}>
+              <View style={styles.resultPhotosRow}>
+                <View style={styles.resultPhotoItem}>
+                  <Text style={styles.resultPhotoLabel}>Reference</Text>
+                  {scanResult.studentId ? (
+                    <Image
+                      source={{ uri: `${API_BASE_URL}/reference-photo/${encodeURIComponent(scanResult.studentId)}` }}
+                      style={[styles.resultPhoto, styles.resultPhotoHalf]}
+                      resizeMode="cover"
+                    />
+                  ) : (
+                    <View style={[styles.resultPhoto, styles.resultPhotoHalf, { justifyContent: 'center', alignItems: 'center' }]}>
+                      <Text style={{ color: '#999', fontSize: 12 }}>N/A</Text>
+                    </View>
+                  )}
+                </View>
+                <View style={styles.resultPhotoItem}>
+                  <Text style={styles.resultPhotoLabel}>Captured</Text>
+                  <Image source={{ uri: scanResult.photoUri }} style={[styles.resultPhoto, styles.resultPhotoHalf]} resizeMode="cover" />
+                </View>
+              </View>
+              <View style={[styles.resultPhotoBadge, scanResult.photoMatch ? styles.resultPhotoBadgeSuccess : styles.resultPhotoBadgeSuspicious]}>
+                <Text style={styles.resultPhotoBadgeText}>{scanResult.photoMatch ? '✓ Photo match' : '! Photo mismatch'}</Text>
+              </View>
+            </View>
+          )}
+          <View style={[styles.resultIconWrap, scanResult.success ? (scanResult.suspicious ? styles.resultIconSuspicious : styles.resultIconSuccess) : (scanResult.expired ? styles.resultIconExpired : styles.resultIconError)]}>
+            <Text style={styles.resultIcon}>{scanResult.success ? (scanResult.suspicious ? '!' : '✓') : (scanResult.expired ? '⏱' : '✕')}</Text>
           </View>
           <Text style={styles.resultTitle}>{scanResult.title}</Text>
           <Text style={styles.resultMessage}>{scanResult.message}</Text>
@@ -349,29 +503,48 @@ export default function App() {
               <Text style={styles.resultBtnSecondaryText}>Back to home</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </ScrollView>
       ) : (
         <>
           <View style={styles.scannerWrap}>
             <CameraView
-              onBarcodeScanned={scanned ? undefined : handleBarcodeScanned}
-              barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+              ref={cameraRef}
+              facing={isPhotoStep ? 'front' : 'back'}
+              onBarcodeScanned={!isPhotoStep && !scanned ? handleBarcodeScanned : undefined}
+              barcodeScannerSettings={!isPhotoStep ? { barcodeTypes: ['qr'] } : undefined}
               style={styles.scanner}
             />
-            <View style={styles.overlay} pointerEvents="box-none">
-              <View style={styles.unfocusedContainer} />
-              <View style={styles.focusedContainer}>
-                <View style={[styles.corner, styles.cornerTL]} />
-                <View style={[styles.corner, styles.cornerTR]} />
-                <View style={[styles.corner, styles.cornerBL]} />
-                <View style={[styles.corner, styles.cornerBR]} />
+            {isPhotoStep ? (
+              <>
+                <View style={styles.photoStepOverlay} pointerEvents="box-none">
+                  <Text style={styles.photoStepTitle}>Verify your identity</Text>
+                  <Text style={styles.photoStepDesc}>Position your face in the oval and take a selfie</Text>
+                  <View style={styles.faceFrameOval} />
+                </View>
+                <TouchableOpacity
+                  style={[styles.captureBtn, capturing && styles.captureBtnDisabled]}
+                  onPress={captureAndVerifyPhoto}
+                  disabled={capturing}
+                >
+                  <Text style={styles.captureBtnText}>{capturing ? 'Verifying…' : 'Capture & verify'}</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <View style={styles.overlay} pointerEvents="box-none">
+                <View style={styles.unfocusedContainer} />
+                <View style={styles.focusedContainer}>
+                  <View style={[styles.corner, styles.cornerTL]} />
+                  <View style={[styles.corner, styles.cornerTR]} />
+                  <View style={[styles.corner, styles.cornerBL]} />
+                  <View style={[styles.corner, styles.cornerBR]} />
+                </View>
+                <View style={styles.unfocusedContainer} />
               </View>
-              <View style={styles.unfocusedContainer} />
-            </View>
+            )}
           </View>
-          {scanned && sending && (
+          {sending && (
             <View style={styles.sendingOverlay}>
-              <Text style={styles.sendingText}>Marking attendance...</Text>
+              <Text style={styles.sendingText}>{capturing ? 'Verifying identity...' : 'Marking attendance...'}</Text>
             </View>
           )}
         </>
@@ -386,6 +559,7 @@ const COLORS = {
   schoolNavyLight: '#2A4A7A',
   success: '#2E7D32',
   error: '#C62828',
+  warning: '#ED6C02', // Amber — recorded but flagged
 };
 
 const styles = StyleSheet.create({
@@ -439,7 +613,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingTop: Platform.OS === 'ios' ? 56 : 48,
     paddingBottom: 16,
     paddingHorizontal: 16,
     backgroundColor: COLORS.schoolNavy,
@@ -449,7 +622,6 @@ const styles = StyleSheet.create({
   backBtn: {
     position: 'absolute',
     left: 16,
-    top: Platform.OS === 'ios' ? 56 : 48,
     bottom: 16,
     justifyContent: 'center',
     paddingVertical: 8,
@@ -472,9 +644,35 @@ const styles = StyleSheet.create({
   sendingOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center' },
   sendingText: { color: '#fff', fontSize: 17, fontWeight: '500' },
 
-  resultScreen: { flex: 1, backgroundColor: '#f5f5f5', paddingHorizontal: 24, paddingTop: 32, alignItems: 'center' },
+  photoStepOverlay: { ...StyleSheet.absoluteFillObject, justifyContent: 'flex-start', alignItems: 'center', paddingTop: 48, backgroundColor: 'transparent' },
+  photoStepTitle: { color: '#fff', fontSize: 20, fontWeight: '700', marginBottom: 8, textAlign: 'center' },
+  photoStepDesc: { color: 'rgba(255,255,255,0.9)', fontSize: 15, textAlign: 'center', paddingHorizontal: 24 },
+  faceFrameOval: {
+    marginTop: 32,
+    width: Math.min(width * 0.88, 300),
+    height: Math.min(width * 0.88, 300),
+    borderRadius: Math.min(width * 0.88, 300) / 2,
+    borderWidth: 3,
+    borderColor: 'rgba(255,255,255,0.9)',
+    backgroundColor: 'transparent',
+  },
+
+  resultScreen: { flex: 1, backgroundColor: '#f5f5f5' },
+  resultScreenContent: { paddingHorizontal: 24, paddingTop: 32, paddingBottom: 40, alignItems: 'center' },
+  resultPhotoWrap: { marginBottom: 20, width: '100%', alignItems: 'center' },
+  resultPhotosRow: { flexDirection: 'row', justifyContent: 'center', marginBottom: 4 },
+  resultPhotoItem: { alignItems: 'center', flex: 1, maxWidth: (width - 48 - 16) / 2, marginHorizontal: 8 },
+  resultPhotoLabel: { fontSize: 12, fontWeight: '600', color: '#666', marginBottom: 6 },
+  resultPhoto: { width: Math.min(width - 48, 200), height: Math.min(width - 48, 200), borderRadius: 12, backgroundColor: '#e0e0e0' },
+  resultPhotoHalf: { width: Math.min((width - 48 - 16) / 2, 140), height: Math.min((width - 48 - 16) / 2, 140) },
+  resultPhotoBadge: { marginTop: 10, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 8, alignSelf: 'center' },
+  resultPhotoBadgeSuccess: { backgroundColor: COLORS.success },
+  resultPhotoBadgeSuspicious: { backgroundColor: COLORS.warning },
+  resultPhotoBadgeText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   resultIconWrap: { width: 80, height: 80, borderRadius: 40, justifyContent: 'center', alignItems: 'center', marginBottom: 24 },
   resultIconSuccess: { backgroundColor: COLORS.success },
+  resultIconSuspicious: { backgroundColor: '#E65100' },
+  resultIconExpired: { backgroundColor: '#F57C00' },
   resultIconError: { backgroundColor: COLORS.error },
   resultIcon: { color: '#fff', fontSize: 40, fontWeight: '700' },
   resultTitle: { fontSize: 22, fontWeight: '700', color: COLORS.schoolNavy, marginBottom: 12, textAlign: 'center' },
@@ -484,4 +682,17 @@ const styles = StyleSheet.create({
   resultBtnPrimaryText: { color: '#fff', fontSize: 17, fontWeight: '600' },
   resultBtnSecondary: { backgroundColor: 'transparent', paddingVertical: 14, alignItems: 'center', borderWidth: 2, borderColor: COLORS.schoolNavy, borderRadius: 12 },
   resultBtnSecondaryText: { color: COLORS.schoolNavy, fontSize: 16, fontWeight: '600' },
+  captureBtn: {
+    position: 'absolute',
+    bottom: 36,
+    alignSelf: 'center',
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    paddingVertical: 12,
+    paddingHorizontal: 18,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)'
+  },
+  captureBtnDisabled: { opacity: 0.6 },
+  captureBtnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
 });
